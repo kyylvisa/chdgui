@@ -7,7 +7,7 @@ import tempfile
 import threading
 import zipfile
 from pathlib import Path
-from PySide6.QtCore import QProcess, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QLoggingCategory, QProcess, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -54,9 +54,11 @@ def get_available_ram_bytes() -> int:
 class ZipExtractWorker(QThread):
     DESCRIPTOR_PRIORITY = (".cue", ".gdi", ".toc")
     FALLBACK_IMAGE_EXTS = (".iso",)
-    RAM_HEADROOM_BYTES = 1024 * 1024 * 1024  # Reserve 1 GiB RAM for OS + chdman
-    TMP_HEADROOM_BYTES = 256 * 1024 * 1024   # Reserve 256 MiB free on /tmp
-    CHUNK_SIZE = 1024 * 1024                 # 1 MiB copy chunks
+    # Keep multi-GB DVDs off tmpfs so chdman + tmpfs cannot trigger systemd-oomd
+    MAX_TMPFS_ARCHIVE_BYTES = int(1.2 * 1024 * 1024 * 1024)  # 1.2 GiB cap for /tmp
+    RAM_HEADROOM_BYTES = 6 * 1024 * 1024 * 1024              # 6 GiB free RAM buffer
+    TMP_HEADROOM_BYTES = 1 * 1024 * 1024 * 1024              # 1 GiB free /tmp buffer
+    CHUNK_SIZE = 1024 * 1024                                 # 1 MiB copy chunks
 
     progress = Signal(int)
     status_note = Signal(str)
@@ -64,28 +66,60 @@ class ZipExtractWorker(QThread):
     failed_extract = Signal(str)
     cancelled_extract = Signal()
 
-    def __init__(self, zip_path: Path, parent=None):
+    def __init__(self, zip_path: Path, fallback_dir: Path, parent=None):
         super().__init__(parent)
         self.zip_path = zip_path
+        self.fallback_dir = fallback_dir
         self._cancel_event = threading.Event()
 
     def cancel(self):
         self._cancel_event.set()
 
-    def _choose_extract_root(self, required_bytes: int) -> tuple[Path, str]:
-        avail_ram = get_available_ram_bytes()
-        tmp_root = Path(tempfile.gettempdir())
+    @staticmethod
+    def _is_tmpfs(path: Path) -> bool:
+        """Return True if the filesystem containing path is tmpfs (per /proc/mounts)."""
         try:
-            tmp_free = shutil.disk_usage(tmp_root).free
+            with open("/proc/mounts", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[1] == str(path):
+                        return parts[2] == "tmpfs"
         except OSError:
-            tmp_free = 0
+            pass
+        return False
 
-        ram_ok = avail_ram >= (required_bytes + self.RAM_HEADROOM_BYTES)
-        tmp_ok = tmp_free >= (required_bytes + self.TMP_HEADROOM_BYTES)
+    def _choose_extract_root(self, required_bytes: int) -> tuple[Path, str]:
+        # A central directory that reports less than the zip's own on-disk size
+        # is untrustworthy (malformed/streamed zip); never route such an archive
+        # to tmpfs — fall through to disk-based extraction instead.
+        try:
+            zip_size = self.zip_path.stat().st_size
+        except OSError:
+            zip_size = 0
+        sizes_trustworthy = zip_size == 0 or required_bytes >= zip_size
 
-        if ram_ok and tmp_ok:
-            return tmp_root, "RAM (/tmp)"
-        return Path.cwd(), "$PWD"
+        if sizes_trustworthy and required_bytes <= self.MAX_TMPFS_ARCHIVE_BYTES:
+            avail_ram = get_available_ram_bytes()
+            tmp_root = Path(tempfile.gettempdir())
+            try:
+                tmp_free = shutil.disk_usage(tmp_root).free
+            except OSError:
+                tmp_free = 0
+
+            ram_ok = avail_ram >= (required_bytes + self.RAM_HEADROOM_BYTES)
+            tmp_ok = tmp_free >= (required_bytes + self.TMP_HEADROOM_BYTES)
+            if ram_ok and tmp_ok:
+                label = "RAM (/tmp)" if self._is_tmpfs(tmp_root) else "/tmp"
+                return tmp_root, label
+
+        pwd = Path.cwd()
+        try:
+            if shutil.disk_usage(pwd).free >= required_bytes + (512 * 1024 * 1024):
+                return pwd, "$PWD"
+        except OSError:
+            pass
+
+        return self.fallback_dir, "output drive"
 
     def run(self):
         temp_dir = None
@@ -97,16 +131,15 @@ class ZipExtractWorker(QThread):
                     return
 
                 total_bytes = sum(m.file_size for m in members)
+
                 extract_root, location_label = self._choose_extract_root(total_bytes)
 
-                # Verify target disk has space when falling back to $PWD
-                if extract_root == Path.cwd():
-                    pwd_free = shutil.disk_usage(extract_root).free
-                    if pwd_free < total_bytes:
-                        self.failed_extract.emit(
-                            f"Insufficient disk space in $PWD for {self.zip_path.name}"
-                        )
-                        return
+                free_bytes = shutil.disk_usage(extract_root).free
+                if free_bytes < total_bytes:
+                    self.failed_extract.emit(
+                        f"Insufficient disk space in {location_label} for {self.zip_path.name}"
+                    )
+                    return
 
                 temp_dir = Path(
                     tempfile.mkdtemp(prefix=".chdgui_tmp_", dir=extract_root)
@@ -118,6 +151,7 @@ class ZipExtractWorker(QThread):
 
                 extracted_bytes = 0
                 extracted_files = []
+                last_pct = -1
 
                 for member in members:
                     if self._cancel_event.is_set():
@@ -127,9 +161,7 @@ class ZipExtractWorker(QThread):
 
                     dest_path = (temp_dir / member.filename).resolve()
                     if not dest_path.is_relative_to(temp_dir_resolved):
-                        raise ValueError(
-                            f"Unsafe path in archive: {member.filename}"
-                        )
+                        raise ValueError(f"Unsafe path in archive: {member.filename}")
 
                     dest_path.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member, "r") as src, open(dest_path, "wb") as dst:
@@ -142,8 +174,10 @@ class ZipExtractWorker(QThread):
                             dst.write(chunk)
                             extracted_bytes += len(chunk)
                             if total_bytes > 0:
-                                pct = int((extracted_bytes / total_bytes) * 100)
-                                self.progress.emit(min(pct, 100))
+                                pct = min(int((extracted_bytes / total_bytes) * 100), 100)
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    self.progress.emit(pct)
 
                     if self._cancel_event.is_set():
                         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -152,12 +186,9 @@ class ZipExtractWorker(QThread):
 
                     extracted_files.append(dest_path)
 
-                # Prefer .cue/.gdi/.toc descriptors before .iso (needed for GDI sets with .iso tracks)
                 descriptor = None
                 for ext in self.DESCRIPTOR_PRIORITY + self.FALLBACK_IMAGE_EXTS:
-                    matches = [
-                        p for p in extracted_files if p.suffix.lower() == ext
-                    ]
+                    matches = [p for p in extracted_files if p.suffix.lower() == ext]
                     if matches:
                         descriptor = sorted(matches)[0]
                         break
@@ -180,6 +211,14 @@ class ZipExtractWorker(QThread):
 class ChdGui(QMainWindow):
     DISC_EXTENSIONS = (".iso", ".cue", ".toc", ".gdi")
     VALID_EXTENSIONS = DISC_EXTENSIONS + (".zip",)
+    MAX_CD_ISO_BYTES = 700 * 1024 * 1024  # 700 MiB ceiling for Mode 1 CD ISOs
+    # createcd uses CD-specific codec names; map the shared UI choices onto them.
+    CD_CODEC_MAP = {
+        "zstd": "cdzl",   # CD Zstd+LZMA interleaved
+        "lzma": "cdlz",   # CD LZMA
+        "flac": "cdfl",   # CD FLAC
+        "none": "none",
+    }
 
     def __init__(self):
         super().__init__()
@@ -198,8 +237,12 @@ class ChdGui(QMainWindow):
         self.completed_jobs = 0
         self.failed_jobs = []
         self.is_cancelled = False
+        self._started_outputs = set()
+
+        self._stdout_buffer = ""
 
         self.setup_ui()
+        self.purge_stale_temp_dirs()
 
     def setup_ui(self):
         # --- Settings Group ---
@@ -208,17 +251,24 @@ class ChdGui(QMainWindow):
 
         self.compression_label = QLabel("Command:")
         self.compression_combo = QComboBox()
-        self.compression_combo.addItems(["createcd", "createdvd", "createhd"])
+        self.compression_combo.addItems(["auto", "createcd", "createdvd", "createhd"])
+
+        self.codec_label = QLabel("Codec:")
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItems(["zstd", "lzma", "flac", "none", "huff"])
 
         self.cpu_label = QLabel("CPU Cores:")
         self.cpu_spinbox = QSpinBox()
         self.cpu_spinbox.setMinimum(1)
         max_cpus = os.cpu_count() or 1
         self.cpu_spinbox.setMaximum(max_cpus)
-        self.cpu_spinbox.setValue(max_cpus)
+        self.cpu_spinbox.setValue(min(4, max_cpus))
 
         settings_layout.addWidget(self.compression_label)
         settings_layout.addWidget(self.compression_combo)
+        settings_layout.addSpacing(20)
+        settings_layout.addWidget(self.codec_label)
+        settings_layout.addWidget(self.codec_combo)
         settings_layout.addSpacing(20)
         settings_layout.addWidget(self.cpu_label)
         settings_layout.addWidget(self.cpu_spinbox)
@@ -315,6 +365,17 @@ class ChdGui(QMainWindow):
 
         self.load_settings()
 
+    def purge_stale_temp_dirs(self):
+        """Clean up orphaned .chdgui_tmp_* folders if a previous run was SIGKILLed."""
+        roots = {Path(tempfile.gettempdir()), Path.cwd()}
+        if self.output_edit.text():
+            roots.add(Path(self.output_edit.text()))
+        for root in roots:
+            if root.is_dir():
+                for item in root.glob(".chdgui_tmp_*"):
+                    if item.is_dir():
+                        shutil.rmtree(item, ignore_errors=True)
+
     def get_settings_path(self):
         xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
         config_dir = Path(xdg_config) / "chdgui"
@@ -329,12 +390,29 @@ class ChdGui(QMainWindow):
                     settings = json.load(f)
                     if "output_directory" in settings:
                         self.output_edit.setText(settings["output_directory"])
+                    if "command" in settings:
+                        idx = self.compression_combo.findText(settings["command"])
+                        if idx >= 0:
+                            self.compression_combo.setCurrentIndex(idx)
+                    if "codec" in settings:
+                        idx = self.codec_combo.findText(settings["codec"])
+                        if idx >= 0:
+                            self.codec_combo.setCurrentIndex(idx)
+                    if "cpu_cores" in settings:
+                        self.cpu_spinbox.setValue(
+                            min(int(settings["cpu_cores"]), self.cpu_spinbox.maximum())
+                        )
             except Exception as e:
                 print(f"Failed to load settings: {e}")
 
     def save_settings(self):
         settings_path = self.get_settings_path()
-        settings = {"output_directory": self.output_edit.text()}
+        settings = {
+            "output_directory": self.output_edit.text(),
+            "command": self.compression_combo.currentText(),
+            "codec": self.codec_combo.currentText(),
+            "cpu_cores": self.cpu_spinbox.value(),
+        }
         try:
             with open(settings_path, "w", encoding="utf-8") as f:
                 json.dump(settings, f, indent=4)
@@ -349,13 +427,21 @@ class ChdGui(QMainWindow):
             except OSError as e:
                 print(f"Failed to remove partial file {out_file}: {e}")
 
+    def cleanup_all_partial_outputs(self):
+        """Remove every output file that was started but never completed."""
+        for out_file in self._started_outputs:
+            try:
+                out_file.unlink(missing_ok=True)
+            except OSError as e:
+                print(f"Failed to remove partial file {out_file}: {e}")
+        self._started_outputs.clear()
+
     def cleanup_temp_dir(self):
         if self.current_temp_dir:
             shutil.rmtree(self.current_temp_dir, ignore_errors=True)
             self.current_temp_dir = None
 
     def preserve_sbi_files(self, out_chd: Path):
-        """Copy any LibCrypt .sbi file from extracted archive alongside the output .chd."""
         if not self.current_temp_dir:
             return
         sbi_files = list(Path(self.current_temp_dir).rglob("*.sbi"))
@@ -382,11 +468,14 @@ class ChdGui(QMainWindow):
             if not self.process.waitForFinished(1000):
                 self.process.kill()
                 self.process.waitForFinished(1000)
-            self.cleanup_partial_output()
 
+        self.cleanup_all_partial_outputs()
         self.cleanup_temp_dir()
         self.save_settings()
         super().closeEvent(event)
+
+    def _existing_items_set(self) -> set[str]:
+        return {self.input_list.item(i).text() for i in range(self.input_list.count())}
 
     @Slot()
     def add_input_files(self):
@@ -397,20 +486,24 @@ class ChdGui(QMainWindow):
             "",
             f"Supported Files ({ext_filter});;All Files (*)",
         )
+        existing = self._existing_items_set()
         for f in files:
-            if not self.input_list.findItems(f, Qt.MatchExactly):
+            if f not in existing:
                 self.input_list.addItem(f)
+                existing.add(f)
 
     @Slot()
     def add_input_folder(self):
         directory = QFileDialog.getExistingDirectory(self, "Select Folder with Disc Images")
         if directory:
+            existing = self._existing_items_set()
             folder_path = Path(directory)
             for f in sorted(folder_path.iterdir()):
                 if f.is_file() and f.suffix.lower() in self.VALID_EXTENSIONS:
                     file_path = str(f)
-                    if not self.input_list.findItems(file_path, Qt.MatchExactly):
+                    if file_path not in existing:
                         self.input_list.addItem(file_path)
+                        existing.add(file_path)
 
     @Slot()
     def clear_input_files(self):
@@ -427,6 +520,43 @@ class ChdGui(QMainWindow):
         self.file_group.setEnabled(enabled)
         self.convert_btn.setEnabled(enabled)
         self.cancel_btn.setEnabled(not enabled)
+
+    @staticmethod
+    def _iso_has_udf(iso_path: Path) -> bool:
+        """Check ISO Volume Recognition Sequence (starting at sector 16) for UDF descriptors."""
+        try:
+            with open(iso_path, "rb") as f:
+                f.seek(0x8000)
+                vrs = f.read(0x10000)
+            for offset in range(0, len(vrs) - 5, 2048):
+                if vrs[offset + 1 : offset + 6] in (b"NSR02", b"NSR03", b"BEA01"):
+                    return True
+            return False
+        except OSError:
+            return False
+
+    def resolve_command(self, source_image: Path) -> str:
+        selected = self.compression_combo.currentText()
+        if selected != "auto":
+            return selected
+
+        if source_image.suffix.lower() == ".iso":
+            try:
+                if (
+                    self._iso_has_udf(source_image)
+                    or source_image.stat().st_size > self.MAX_CD_ISO_BYTES
+                ):
+                    return "createdvd"
+            except OSError:
+                pass
+
+        return "createcd"
+
+    def resolve_codec(self, command: str) -> str:
+        selected = self.codec_combo.currentText()
+        if command == "createcd":
+            return self.CD_CODEC_MAP.get(selected, "cdzl")
+        return selected  # createdvd / createhd take the names verbatim
 
     @Slot()
     def start_conversion(self):
@@ -454,15 +584,24 @@ class ChdGui(QMainWindow):
         out_dir_path = Path(output_dir)
         out_dir_path.mkdir(parents=True, exist_ok=True)
 
-        disk_pattern = re.compile(r"(?i)\s*\(?(?:disk|disc)\s*(\d+)\)?")
+        if not os.access(out_dir_path, os.W_OK):
+            QMessageBox.critical(
+                self, "Error", f"Output directory is not writable: {output_dir}"
+            )
+            return
+
+        # Strip "(Disc N)" and any trailing Redump disc subtitle tags for grouping
+        disk_pattern = re.compile(
+            r"(?i)\s*\((?:disk|disc)\s*(\d+)\).*$|\s*(?:disk|disc)\s*(\d+).*$"
+        )
         multi_groups = {}
         single_files = []
 
         for f in input_files:
             match = disk_pattern.search(f.stem)
             if match:
-                disc_num = int(match.group(1))
-                base_name = disk_pattern.sub("", f.stem).strip()
+                disc_num = int(match.group(1) or match.group(2))
+                base_name = f.stem[: match.start()].strip(" -_")
                 multi_groups.setdefault(base_name, []).append((disc_num, f))
             else:
                 single_files.append(f)
@@ -555,9 +694,10 @@ class ChdGui(QMainWindow):
         self.batch_progress.setValue(batch_percent)
 
         if in_file.suffix.lower() == ".zip":
-            self.extract_worker = ZipExtractWorker(in_file, self)
+            self.extract_worker = ZipExtractWorker(in_file, out_file.parent, self)
             self.extract_worker.progress.connect(self.current_progress.setValue)
             self.extract_worker.status_note.connect(self.status_label.setText)
+            self.extract_worker.status_note.connect(lambda msg: print(msg, flush=True))
             self.extract_worker.finished_extract.connect(self.on_extract_finished)
             self.extract_worker.failed_extract.connect(self.on_extract_failed)
             self.extract_worker.cancelled_extract.connect(self.on_extract_cancelled)
@@ -567,10 +707,13 @@ class ChdGui(QMainWindow):
 
     def start_chdman(self, source_image: Path, out_file: Path):
         display_name = self.current_job[0].name if self.current_job else source_image.name
-        self.status_label.setText(f"Status: Converting {display_name}...")
+        command = self.resolve_command(source_image)
+        codec = self.resolve_codec(command)
+        self.status_label.setText(f"Status: Converting {display_name} ({command})...")
         self.current_progress.setValue(0)
+        self._stdout_buffer = ""
+        self._started_outputs.add(out_file)
 
-        command = self.compression_combo.currentText()
         cpu_cores = str(self.cpu_spinbox.value())
 
         args = [
@@ -578,6 +721,8 @@ class ChdGui(QMainWindow):
             "-f",
             "-np",
             cpu_cores,
+            "-c",
+            codec,
             "-i",
             str(source_image),
             "-o",
@@ -633,6 +778,9 @@ class ChdGui(QMainWindow):
             self.status_label.setText("Status: Cancelled")
             self.set_ui_enabled(True)
 
+        # Remove partial outputs from this and any earlier jobs in the batch.
+        self.cleanup_all_partial_outputs()
+
     @Slot()
     def force_kill_if_running(self):
         if self.process.state() != QProcess.NotRunning:
@@ -640,18 +788,39 @@ class ChdGui(QMainWindow):
 
     @Slot()
     def handle_stdout(self):
-        data = self.process.readAllStandardOutput().data().decode("utf-8", errors="replace")
-        matches = re.findall(r"(\d+(?:\.\d+)?)%", data)
-        if matches:
-            try:
-                percent = float(matches[-1])
-                self.current_progress.setValue(int(percent))
-            except ValueError:
-                pass
+        chunk = self.process.readAllStandardOutput().data().decode("utf-8", errors="replace")
+        self._stdout_buffer += chunk
+
+        # Split on carriage returns/newlines; keep any trailing partial line for the next read
+        lines = re.split(r"[\r\n]+", self._stdout_buffer)
+        self._stdout_buffer = lines.pop()
+
+        for line in lines:
+            if not line.strip():
+                continue
+
+            # Drive the GUI progress bar from chdman's "N% complete" lines.
+            match = re.search(r"(\d+(?:\.\d+)?)%\s*complete", line)
+            if match:
+                try:
+                    self.current_progress.setValue(int(float(match.group(1))))
+                except ValueError:
+                    pass
+                # Progress lines arrive every few percent; skip echoing them
+                # so the terminal stays readable (the bar shows the progress).
+                continue
+
+            # Echo all other chdman output to the launching terminal.
+            print(line, flush=True)
 
     @Slot(int, QProcess.ExitStatus)
     def process_finished(self, exitCode, exitStatus):
         self.kill_timer.stop()
+
+        # The job is done (success, failure, or cancel); its output is no
+        # longer a "partial" file that a later cancel should remove.
+        if self.current_job:
+            self._started_outputs.discard(self.current_job[1])
 
         if self.is_cancelled:
             self.cleanup_partial_output()
@@ -678,6 +847,10 @@ class ChdGui(QMainWindow):
 
 
 if __name__ == "__main__":
+    QLoggingCategory.setFilterRules(
+        "kf.kio.widgets.kdirmodel.warning=false\n"
+        "kf.iconthemes.warning=false"
+    )
     app = QApplication(sys.argv)
     window = ChdGui()
     window.show()
