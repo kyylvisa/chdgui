@@ -3,8 +3,11 @@ import os
 import re
 import shutil
 import sys
+import tempfile
+import threading
+import zipfile
 from pathlib import Path
-from PySide6.QtCore import QProcess, Qt, QTimer, Slot
+from PySide6.QtCore import QProcess, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -24,8 +27,159 @@ from PySide6.QtWidgets import (
 )
 
 
+def get_available_ram_bytes() -> int:
+    """Return available system memory in bytes, or 0 if unavailable."""
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        try:
+            with open(meminfo, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+
+    if hasattr(os, "sysconf"):
+        try:
+            pages = os.sysconf("SC_AVPHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return pages * page_size
+        except (ValueError, OSError):
+            pass
+
+    return 0
+
+
+class ZipExtractWorker(QThread):
+    DESCRIPTOR_PRIORITY = (".cue", ".gdi", ".toc")
+    FALLBACK_IMAGE_EXTS = (".iso",)
+    RAM_HEADROOM_BYTES = 1024 * 1024 * 1024  # Reserve 1 GiB RAM for OS + chdman
+    TMP_HEADROOM_BYTES = 256 * 1024 * 1024   # Reserve 256 MiB free on /tmp
+    CHUNK_SIZE = 1024 * 1024                 # 1 MiB copy chunks
+
+    progress = Signal(int)
+    status_note = Signal(str)
+    finished_extract = Signal(str, str)  # (descriptor_path, temp_dir)
+    failed_extract = Signal(str)
+    cancelled_extract = Signal()
+
+    def __init__(self, zip_path: Path, parent=None):
+        super().__init__(parent)
+        self.zip_path = zip_path
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def _choose_extract_root(self, required_bytes: int) -> tuple[Path, str]:
+        avail_ram = get_available_ram_bytes()
+        tmp_root = Path(tempfile.gettempdir())
+        try:
+            tmp_free = shutil.disk_usage(tmp_root).free
+        except OSError:
+            tmp_free = 0
+
+        ram_ok = avail_ram >= (required_bytes + self.RAM_HEADROOM_BYTES)
+        tmp_ok = tmp_free >= (required_bytes + self.TMP_HEADROOM_BYTES)
+
+        if ram_ok and tmp_ok:
+            return tmp_root, "RAM (/tmp)"
+        return Path.cwd(), "$PWD"
+
+    def run(self):
+        temp_dir = None
+        try:
+            with zipfile.ZipFile(self.zip_path, "r") as zf:
+                members = [m for m in zf.infolist() if not m.is_dir()]
+                if not members:
+                    self.failed_extract.emit(f"Archive is empty: {self.zip_path.name}")
+                    return
+
+                total_bytes = sum(m.file_size for m in members)
+                extract_root, location_label = self._choose_extract_root(total_bytes)
+
+                # Verify target disk has space when falling back to $PWD
+                if extract_root == Path.cwd():
+                    pwd_free = shutil.disk_usage(extract_root).free
+                    if pwd_free < total_bytes:
+                        self.failed_extract.emit(
+                            f"Insufficient disk space in $PWD for {self.zip_path.name}"
+                        )
+                        return
+
+                temp_dir = Path(
+                    tempfile.mkdtemp(prefix=".chdgui_tmp_", dir=extract_root)
+                )
+                temp_dir_resolved = temp_dir.resolve()
+                self.status_note.emit(
+                    f"Status: Extracting {self.zip_path.name} via {location_label}..."
+                )
+
+                extracted_bytes = 0
+                extracted_files = []
+
+                for member in members:
+                    if self._cancel_event.is_set():
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                        self.cancelled_extract.emit()
+                        return
+
+                    dest_path = (temp_dir / member.filename).resolve()
+                    if not dest_path.is_relative_to(temp_dir_resolved):
+                        raise ValueError(
+                            f"Unsafe path in archive: {member.filename}"
+                        )
+
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member, "r") as src, open(dest_path, "wb") as dst:
+                        while True:
+                            if self._cancel_event.is_set():
+                                break
+                            chunk = src.read(self.CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                            extracted_bytes += len(chunk)
+                            if total_bytes > 0:
+                                pct = int((extracted_bytes / total_bytes) * 100)
+                                self.progress.emit(min(pct, 100))
+
+                    if self._cancel_event.is_set():
+                        shutil.rmtree(temp_dir, ignore_errors=True)
+                        self.cancelled_extract.emit()
+                        return
+
+                    extracted_files.append(dest_path)
+
+                # Prefer .cue/.gdi/.toc descriptors before .iso (needed for GDI sets with .iso tracks)
+                descriptor = None
+                for ext in self.DESCRIPTOR_PRIORITY + self.FALLBACK_IMAGE_EXTS:
+                    matches = [
+                        p for p in extracted_files if p.suffix.lower() == ext
+                    ]
+                    if matches:
+                        descriptor = sorted(matches)[0]
+                        break
+
+                if descriptor is None:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    self.failed_extract.emit(
+                        f"No .cue, .gdi, .toc, or .iso found inside {self.zip_path.name}"
+                    )
+                    return
+
+                self.finished_extract.emit(str(descriptor), str(temp_dir))
+
+        except Exception as e:
+            if temp_dir is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            self.failed_extract.emit(f"{self.zip_path.name} ({e})")
+
+
 class ChdGui(QMainWindow):
-    VALID_EXTENSIONS = (".iso", ".cue", ".toc", ".gdi")
+    DISC_EXTENSIONS = (".iso", ".cue", ".toc", ".gdi")
+    VALID_EXTENSIONS = DISC_EXTENSIONS + (".zip",)
 
     def __init__(self):
         super().__init__()
@@ -38,6 +192,8 @@ class ChdGui(QMainWindow):
 
         self.conversion_queue = []
         self.current_job = None
+        self.current_temp_dir = None
+        self.extract_worker = None
         self.total_jobs = 0
         self.completed_jobs = 0
         self.failed_jobs = []
@@ -193,10 +349,31 @@ class ChdGui(QMainWindow):
             except OSError as e:
                 print(f"Failed to remove partial file {out_file}: {e}")
 
+    def cleanup_temp_dir(self):
+        if self.current_temp_dir:
+            shutil.rmtree(self.current_temp_dir, ignore_errors=True)
+            self.current_temp_dir = None
+
+    def preserve_sbi_files(self, out_chd: Path):
+        """Copy any LibCrypt .sbi file from extracted archive alongside the output .chd."""
+        if not self.current_temp_dir:
+            return
+        sbi_files = list(Path(self.current_temp_dir).rglob("*.sbi"))
+        if len(sbi_files) == 1:
+            shutil.copy2(sbi_files[0], out_chd.with_suffix(".sbi"))
+        else:
+            for sbi in sbi_files:
+                shutil.copy2(sbi, out_chd.parent / sbi.name)
+
     def closeEvent(self, event):
         self.kill_timer.stop()
+        self.is_cancelled = True
+
+        if self.extract_worker and self.extract_worker.isRunning():
+            self.extract_worker.cancel()
+            self.extract_worker.wait(2000)
+
         if self.process.state() != QProcess.NotRunning:
-            self.is_cancelled = True
             try:
                 self.process.finished.disconnect(self.process_finished)
             except (RuntimeError, TypeError):
@@ -207,6 +384,7 @@ class ChdGui(QMainWindow):
                 self.process.waitForFinished(1000)
             self.cleanup_partial_output()
 
+        self.cleanup_temp_dir()
         self.save_settings()
         super().closeEvent(event)
 
@@ -215,9 +393,9 @@ class ChdGui(QMainWindow):
         ext_filter = " ".join(f"*{ext}" for ext in self.VALID_EXTENSIONS)
         files, _ = QFileDialog.getOpenFileNames(
             self,
-            "Select Disc Images",
+            "Select Disc Images or Archives",
             "",
-            f"Disc Images ({ext_filter});;All Files (*)",
+            f"Supported Files ({ext_filter});;All Files (*)",
         )
         for f in files:
             if not self.input_list.findItems(f, Qt.MatchExactly):
@@ -319,6 +497,7 @@ class ChdGui(QMainWindow):
         self.completed_jobs = 0
         self.failed_jobs = []
         self.current_job = None
+        self.current_temp_dir = None
         self.is_cancelled = False
 
         self.batch_progress.setValue(0)
@@ -328,6 +507,8 @@ class ChdGui(QMainWindow):
         self.run_next_job()
 
     def run_next_job(self):
+        self.cleanup_temp_dir()
+
         if self.is_cancelled:
             self.current_job = None
             self.status_label.setText("Status: Cancelled")
@@ -368,12 +549,26 @@ class ChdGui(QMainWindow):
         self.current_job = self.conversion_queue.pop(0)
         in_file, out_file = self.current_job
 
-        self.status_label.setText(f"Status: Converting {in_file.name}...")
         self.current_progress.setValue(0)
-
         processed = self.completed_jobs + len(self.failed_jobs)
         batch_percent = int((processed / self.total_jobs) * 100) if self.total_jobs else 0
         self.batch_progress.setValue(batch_percent)
+
+        if in_file.suffix.lower() == ".zip":
+            self.extract_worker = ZipExtractWorker(in_file, self)
+            self.extract_worker.progress.connect(self.current_progress.setValue)
+            self.extract_worker.status_note.connect(self.status_label.setText)
+            self.extract_worker.finished_extract.connect(self.on_extract_finished)
+            self.extract_worker.failed_extract.connect(self.on_extract_failed)
+            self.extract_worker.cancelled_extract.connect(self.on_extract_cancelled)
+            self.extract_worker.start()
+        else:
+            self.start_chdman(in_file, out_file)
+
+    def start_chdman(self, source_image: Path, out_file: Path):
+        display_name = self.current_job[0].name if self.current_job else source_image.name
+        self.status_label.setText(f"Status: Converting {display_name}...")
+        self.current_progress.setValue(0)
 
         command = self.compression_combo.currentText()
         cpu_cores = str(self.cpu_spinbox.value())
@@ -384,22 +579,57 @@ class ChdGui(QMainWindow):
             "-np",
             cpu_cores,
             "-i",
-            str(in_file),
+            str(source_image),
             "-o",
             str(out_file),
         ]
 
         self.process.start("chdman", args)
 
+    @Slot(str, str)
+    def on_extract_finished(self, descriptor_path: str, temp_dir: str):
+        self.extract_worker = None
+        self.current_temp_dir = Path(temp_dir)
+
+        if self.is_cancelled or not self.current_job:
+            self.cleanup_temp_dir()
+            self.current_job = None
+            self.status_label.setText("Status: Cancelled")
+            self.set_ui_enabled(True)
+            return
+
+        _, out_file = self.current_job
+        self.start_chdman(Path(descriptor_path), out_file)
+
+    @Slot(str)
+    def on_extract_failed(self, error_msg: str):
+        self.extract_worker = None
+        self.failed_jobs.append(error_msg)
+        self.status_label.setText(f"Status: Extraction failed ({error_msg}), skipping...")
+        self.run_next_job()
+
+    @Slot()
+    def on_extract_cancelled(self):
+        self.extract_worker = None
+        self.cleanup_temp_dir()
+        self.current_job = None
+        self.status_label.setText("Status: Cancelled")
+        self.set_ui_enabled(True)
+
     @Slot()
     def cancel_conversion(self):
         self.is_cancelled = True
         self.cancel_btn.setEnabled(False)
-        if self.process.state() != QProcess.NotRunning:
+
+        if self.extract_worker and self.extract_worker.isRunning():
+            self.status_label.setText("Status: Cancelling extraction...")
+            self.extract_worker.cancel()
+        elif self.process.state() != QProcess.NotRunning:
             self.status_label.setText("Status: Cancelling...")
             self.process.terminate()
             self.kill_timer.start(2000)
         else:
+            self.cleanup_temp_dir()
             self.status_label.setText("Status: Cancelled")
             self.set_ui_enabled(True)
 
@@ -425,6 +655,7 @@ class ChdGui(QMainWindow):
 
         if self.is_cancelled:
             self.cleanup_partial_output()
+            self.cleanup_temp_dir()
             self.current_job = None
             self.status_label.setText("Status: Cancelled")
             self.set_ui_enabled(True)
@@ -437,9 +668,12 @@ class ChdGui(QMainWindow):
             print(f"Error: chdman failed for {failed_name}")
             self.status_label.setText(f"Status: Failed {failed_name}, skipping...")
         else:
+            if self.current_job:
+                self.preserve_sbi_files(self.current_job[1])
             self.completed_jobs += 1
             self.current_progress.setValue(100)
 
+        self.cleanup_temp_dir()
         self.run_next_job()
 
 
