@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Secrets -- never commit private keys
+*.pem
+*.key
+*.ppk
+*.pub
+id_rsa
+id_ed25519
+githubssh
+
+# Local test artefacts
+*.chd.part
+.chdgui_tmp_*/
