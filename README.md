@@ -1,88 +1,158 @@
 # chdGUI
 
-A lightweight Qt6 desktop frontend for MAME's `chdman` utility that batch-converts disc images and `.zip` archives into compressed `.chd` files.
+A lightweight Qt6 desktop frontend for MAME's `chdman` utility. It batch-converts
+disc images and `.zip` archives into compressed `.chd` files, with safe temporary
+extraction, multi-disc playlist generation, and non-destructive output handling.
 
-![chdGUI main window](img/chdGUI.jpg)
+![chdGUI main window](img/chdGUI.png)
 
 ## Features
 
-- **Broad Disc & Archive Support:** Accepts `.cue`, `.gdi`, `.toc`, `.iso`, and `.zip` inputs via individual file selection or whole-folder scanning, automatically avoiding duplicate queue entries.
-- **Non-Destructive Outputs:** Existing `.chd` files are skipped by default and reported as "skipped" rather than "failed"; `chdman` is run without `-f`, so it cannot replace them. Enable **Overwrite existing .chd** to opt in; only then is `-f` passed.
-- **Configurable `chdman` Modes:** Supports `createcd`, `createdvd`, and `createhd` commands with adjustable CPU thread allocation (`-np`, defaulting to 4 or the number of logical cores) and an optional address-space cap for the `chdman` child process.
-- **Multi-Disc Grouping & `.m3u` Playlists:** Automatically detects `Disc N` / `Disk N` naming patterns, sorts multi-disc titles numerically (e.g., `Disc 2` before `Disc 10`), places converted `.chd` files into a `<Game Name>/` subdirectory, and generates a ready-to-use `<Game Name>.m3u` playlist in the output root.
-- **Disk-Only Archive Extraction:** `.zip` archives are extracted to a scratch directory **on the output filesystem**; extraction never targets tmpfs/RAM. Free space and a safety cap are checked before any bytes are written. Zip-Slip paths are rejected and an extracted size that disagrees with the central directory aborts the job.
-- **PAL PS1 LibCrypt (`.sbi`) Preservation:** Detects `.sbi` subchannel files inside `.zip` archives and copies them alongside the resulting `.chd` so LibCrypt-protected titles work out of the box in emulators.
-- **Non-Blocking Execution & Fault-Tolerant Batching:**
-  - Runs extraction on a background `QThread` and `chdman` via `QProcess`, keeping the UI responsive with real-time per-file and overall batch progress bars.
-  - Every `QThread` is cancelled, waited for, and deleted; the window refuses to close while an extraction is still unwinding, so a running thread can never be destroyed with its parent.
-  - `QProcess.errorOccurred` is handled, so a missing or unexecutable `chdman` fails the job instead of leaving the batch stuck with a disabled UI.
-  - Supports graceful cancellation (`SIGTERM` with an asynchronous 2-second `SIGKILL` fallback) and removes incomplete `.chd` outputs on cancel or crash.
-  - Continues processing remaining queued items if an individual conversion fails, summarizing errors once the batch finishes.
-- **XDG Config Persistence:** Remembers the last-used output directory and encoding settings in `$XDG_CONFIG_HOME/chdgui/settings.json` (falling back to `~/.config/chdgui/settings.json`). Settings are validated field-by-field and written atomically.
+- **Broad Disc & Archive Support:** Accepts `.cue`, `.gdi`, `.toc`, `.iso`, and
+  `.zip` inputs via individual file selection or whole-folder scanning, avoiding
+  duplicate queue entries.
+- **Non-Destructive Outputs (default):** Existing `.chd` files are skipped and
+  reported as *skipped*, not failed. Extraction and chdman are not even started,
+  and `-f` is never passed. Enable **Overwrite existing .chd** to opt in to
+  replacement; only then does chdGUI pass `chdman -f`.
+- **Configurable `chdman` Modes:** Supports `auto`, `createcd`, `createdvd`, and
+  `createhd`, with selectable codecs (`zstd`, `lzma`, `flac`, `none`, `huff`),
+  CPU thread allocation (`-np`), and an optional address-space cap for the
+  chdman child process.
+- **Multi-Disc Grouping & `.m3u` Playlists:** Detects `Disc N` / `Disk N` naming,
+  sorts numerically (`Disc 2` before `Disc 10`), places `.chd` files in a
+  `<Game Name>/` subdirectory, and writes a ready-to-use `<Game Name>.m3u` in the
+  output root.
+- **Disk-Only Archive Extraction:** `.zip` contents are extracted to a scratch
+  directory **on the output filesystem**; chdGUI never selects tmpfs/RAM
+  automatically. Free space plus a 512 MiB headroom is checked before writing;
+  Zip-Slip paths, oversized archives, and size mismatches abort the job.
+- **PAL PS1 LibCrypt (`.sbi`) Preservation:** `.sbi` subchannel files found in a
+  `.zip` are copied next to the resulting `.chd`.
+- **Responsive, Fault-Tolerant Batching:**
+  - Extraction runs on a `QThread`; chdman runs via `QProcess`; progress bars
+    report per-file and overall batch progress.
+  - Threads are always cancelled, waited for, and deleted. The window refuses to
+    close while extraction is still unwinding.
+  - `QProcess.errorOccurred` and start timeouts are handled, so a missing or
+    unexecutable chdman fails the current job instead of hanging the batch.
+  - Cancellation sends `SIGTERM`, then escalates to `SIGKILL` after two seconds;
+    incomplete `.chd` outputs are removed.
+  - A failed item does not stop the batch; errors are summarized at the end.
+- **XDG Settings:** Output directory, command, codec, CPU cores, memory limit,
+  and the overwrite preference persist in
+  `$XDG_CONFIG_HOME/chdgui/settings.json` (falling back to
+  `~/.config/chdgui/settings.json`). Settings are validated field-by-field and
+  written atomically.
 
-## Libraries & Dependencies
+## Requirements
 
-### System Requirements
-- **`chdman`** (provided by `mame-tools` or `mame` on most Linux distributions) available in `PATH`
-- **Python 3.10+**
-- **`prlimit`** from util-linux (optional, strongly recommended): PySide6 does not expose `QProcess.setChildProcessModifier`, so chdGUI uses `prlimit` to enforce the per-process memory cap.
+### System
 
-### Python Packages
-- **`PySide6`** (`QtWidgets`, `QtCore`): GUI layout, signal/slot state management, `QProcess` execution, `QThread` archive extraction, and `QTimer` process supervision.
-- **Python Standard Library** only for all non-GUI logic (`zipfile`, `tempfile`, `shutil`, `threading`, `pathlib`, `re`, `json`, `os`, `sys`, `resource`).
+- **`chdman`** from MAME tools (`mame-tools` or `mame` on most distributions),
+  available in `PATH`.
+- **Python 3.10+**.
+- **Linux** is the primary target (`/proc/meminfo`, POSIX signals, `prlimit`).
+- **`prlimit`** from util-linux (optional but recommended). PySide6 does not
+  expose `QProcess.setChildProcessModifier`, so chdGUI uses `prlimit` to enforce
+  the chdman address-space limit. Without it, conversions run uncapped and a
+  warning is logged.
 
-## Installation & Usage
+### Python
+
+- [`PySide6`](https://pypi.org/project/PySide6/) >= 6.4.
+- Standard library only for all non-GUI logic (`zipfile`, `tempfile`, `shutil`,
+  `threading`, `pathlib`, `re`, `json`, `os`, `sys`, `resource`).
+
+## Installation
+
+From a checkout:
 
 ```bash
-pip install PySide6
+python -m venv .venv
+. .venv/bin/activate
+pip install -e ".[dev]"   # dev extras include pytest, mypy, ruff
 python -m chdgui
 ```
 
-or install the package and use the console script:
+Or install the package and use the console script:
 
 ```bash
 pip install .
 chdgui
 ```
 
-## Memory behaviour
-
-The previous implementation extracted archives into `/tmp` whenever it was tmpfs, which is RAM-backed on most distributions. Combined with chdman's per-thread LZMA encoder state, a 4-thread job could consume tens of gigabytes of RAM. That path has been removed:
-
-1. Scratch data always goes to the output filesystem.
-2. `MemAvailable` is no longer used to justify a RAM-backed extraction; disk free space is checked with a 512 MiB headroom.
-3. `chdman` is started under an address-space limit. The default ("auto") is derived from the codec and thread count (e.g. ~6 GiB per LZMA thread for DVD images) and clamped to 90% of available RAM. The UI's **Mem limit** field overrides it.
-
-If a large conversion is rejected by the cap, raise the **Mem limit** value or reduce **CPU Cores**; LZMA encoder memory scales roughly linearly with threads.
-
-## Project layout
-
-```text
-chdgui/
-  __main__.py        # python -m chdgui
-  app.py             # QApplication bootstrap + logging
-  chdman.py          # argv construction, codec/command resolution, stdout parsing
-  constants.py       # shared sizes, extensions, patterns
-  errors.py          # typed, user-reportable exceptions
-  extraction.py      # disk-only ZIP extraction + stale-scratch cleanup (no Qt)
-  planning.py        # Job/ConversionPlan, disc grouping, .m3u generation (no Qt)
-  settings.py        # validated, atomic XDG settings (no Qt)
-  system.py          # RAM/disk probing, memory estimate, prlimit helper
-  workers.py         # QThread wrapper around extraction
-  ui/main_window.py  # Qt window and batch state machine
-tests/               # pytest suite for the non-GUI modules
-```
-
-The non-GUI modules do not import PySide6, so they can be tested headlessly.
-
-## Tests and static checks
+With pipx:
 
 ```bash
-python -m pytest
-.venv/bin/python -m mypy chdgui
-uvx ruff check chdgui tests
+pipx install .
+chdgui
 ```
 
-## Security
+## Usage
 
-See [SECURITY.md](SECURITY.md). Do not commit private keys; `*.pem`, `*.key`, `id_*`, and `githubssh` are ignored.
+1. Run with `python -m chdgui`.
+2. **Add inputs** with **Add Files** or **Add Folder**.
+3. **Choose the output directory** with **Browse**.
+4. **Configure the job:**
+   - **Command:** `auto` (CD/DVD detection for ISOs), `createcd`,
+     `createdvd`, or `createhd`.
+   - **Codec:** `zstd`, `lzma`, `flac`, `none`, or `huff`. For `createcd`,
+     chdGUI maps the shared choices to chdman's CD names (`zstd` → `cdzl`,
+     `lzma` → `cdlz`, `flac` → `cdfl`); `huff` falls back to `cdzl` for CD.
+   - **CPU Cores:** chdman `-np` value.
+   - **Mem limit:** address-space cap for chdman; `auto` derives a value from the
+     codec and thread count (`0` in the config file means auto).
+   - **Overwrite existing .chd:** unchecked by default; see below.
+5. **Convert** starts the batch. **Cancel** stops extraction or chdman and
+   removes incomplete outputs.
+
+### Overwrite policy
+
+With **Overwrite existing .chd** unchecked:
+
+- an existing output is reported as `skipped` (not `failed`);
+- chdman is **not** launched and archives are **not** extracted for that item;
+- chdman is invoked **without `-f`**, so it cannot replace a file even if one
+  appears between the existence check and process start;
+- the final status distinguishes outcomes, e.g.
+  `Converted 3 file(s). Skipped 2 existing.`
+
+With the checkbox enabled:
+
+- chdman runs with `-f` and existing `.chd` files are replaced;
+- the choice is persisted in the settings file.
+
+A pre-existing **truncated or partial** `.chd` is also skipped while overwrite
+is disabled. Enable overwrite once to replace it.
+
+### Output layout
+
+- Single-disc input: `<output>/Game.chd`
+- Inputs named `Game (Disc 1).cue`, `Game (Disc 2).cue`:
+  - `<output>/Game/Game (Disc 1).chd`
+  - `<output>/Game/Game (Disc 2).chd`
+  - `<output>/Game.m3u` containing `Game/Game (Disc 1).chd` etc.
+- Matching `.sbi` files are copied as `<output>/Game.sbi` (or next to the
+  relevant multi-disc `.chd`).
+
+Duplicate output paths within one batch are rejected before conversion starts.
+
+### Settings file
+
+`$XDG_CONFIG_HOME/chdgui/settings.json` (or `~/.config/chdgui/settings.json`)
+contains:
+
+```json
+{
+    "output_directory": "/absolute/path",
+    "command": "auto",
+    "codec": "zstd",
+    "cpu_cores": 4,
+    "memory_limit_gb": 0,
+    "overwrite_existing": false
+}
+```
+
+Invalid or dangerous values are ignored: non-absolute output paths are discarded,
+unknown commands/codecs fall back to defaults, and cores/memory are clamped.
