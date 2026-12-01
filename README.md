@@ -156,3 +156,6 @@ contains:
 
 Invalid or dangerous values are ignored: non-absolute output paths are discarded,
 unknown commands/codecs fall back to defaults, and cores/memory are clamped.
+
+# AI Disclosure
+This tool was made with a combination of Google's Gemini Pro (initial creation and XDG support), Qwen3.8 27B (core functionality work) and DeepSeek Flash (code reviews, bug fixes). If AI usage is a problem for you, don't use this.
